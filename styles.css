@@ -28,6 +28,8 @@
 	width: 16px;
 	cursor: col-resize;
 	z-index: 5;
+	/* Pointer Events: let the handle own touch drags instead of scrolling */
+	touch-action: none;
 }
 
 .tlh-col-resizer::after {

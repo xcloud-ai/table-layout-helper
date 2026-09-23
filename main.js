@@ -5,14 +5,17 @@
  * Features:
  *   1. Custom table layout (fixed / auto)
  *   2. Table width control (100% / custom / auto)
- *   3. Column width: first column fixed
- *   4. Vertical alignment: top / middle / bottom
- *   5. Custom line height
- *   6. Header style: first row and/or first column as header
+ *   3. Vertical alignment: top / middle / bottom
+ *   4. Custom line height
+ *   5. Header style: first row and/or first column as header
  *       (independent toggles), bold by default, optional text color
- *   7. Column resize: drag the right edge of any header cell, or
+ *   6. Column resize: drag the right edge of any header cell (the two
+ *       adjacent columns share the delta, total width stays constant);
  *       double-click the edge to type an exact width; widths persist
  *       per table in plugin data and are restored on reopen
+ *   7. Auto-fit: manual ribbon/command action for visible tables plus
+ *       an optional progressive fit as tables scroll into view, so a
+ *       whole document gets fitted by simply scrolling through it
  *
  * Implementation: Dynamic <style> injection into document.head
  * No !important used — overrides via selector specificity
@@ -79,8 +82,8 @@ const I18N = {
     setting_table_width: "表格宽度",
     setting_table_width_desc: "支持 100% / auto / 像素值（如 800px）",
     // Settings - column width
-    setting_first_col_width: "首列宽度",
-    setting_first_col_width_desc: "像素值（如 200），留空为自动",
+    setting_auto_fit_on_scroll: "滚动时自动适配",
+    setting_auto_fit_on_scroll_desc: "开启后，表格滚动进入可视区域时自动适配列宽并记忆；长文档从头滚动到底即可整理全文，已手动调过列宽的表格不会被覆盖",
     // Settings - alignment
     setting_vertical_align: "垂直对齐",
     setting_vertical_align_desc: "单元格内容的垂直对齐方式",
@@ -92,7 +95,9 @@ const I18N = {
     notice_widths_cleared: "已清除本文件的表格列宽",
     cmd_autofit: "自动适配当前文件表格列宽",
     notice_autofit: "已适配 {n} 个表格的列宽",
-    notice_autofit_skipped: "{n} 个表格不在可视区域已跳过，滚动到该表格后重新点击即可",
+    notice_autofit_skipped: "{n} 个表格不在可视区域，滚动到该表格时将自动适配",
+    notice_autofit_skipped_off: "{n} 个表格不在可视区域已跳过，可滚动到该表格后重新点击",
+    notice_autofit_manual: "已保留 {n} 个手动调整的列宽",
     setting_autofit: "自动适配列宽",
     setting_autofit_desc: "点击后将当前文件所有表格列宽调整为内容单行显示",
     btn_autofit: "适配当前文件",
@@ -155,8 +160,8 @@ const I18N = {
     setting_table_width: "Table width",
     setting_table_width_desc: "Supports 100% / auto / pixel value (e.g. 800px)",
     // Settings - column width
-    setting_first_col_width: "First column width",
-    setting_first_col_width_desc: "Pixel value (e.g. 200), leave empty for auto",
+    setting_auto_fit_on_scroll: "Auto-fit on scroll",
+    setting_auto_fit_on_scroll_desc: "When enabled, tables are auto-fitted and remembered as they scroll into view; scrolling through a long document fits the whole file. Tables you resized manually are never overwritten",
     // Settings - alignment
     setting_vertical_align: "Vertical alignment",
     setting_vertical_align_desc: "Vertical alignment of cell content",
@@ -168,7 +173,9 @@ const I18N = {
     notice_widths_cleared: "Column widths cleared for this file",
     cmd_autofit: "Auto-fit column widths for current file",
     notice_autofit: "Fitted {n} table(s)",
-    notice_autofit_skipped: "{n} tables outside the viewport were skipped; scroll to them and run again",
+    notice_autofit_skipped: "{n} tables outside the viewport will be auto-fitted when you scroll to them",
+    notice_autofit_skipped_off: "{n} tables outside the viewport were skipped; scroll to them and run again",
+    notice_autofit_manual: "{n} manually adjusted column(s) preserved",
     setting_autofit: "Auto-fit column widths",
     setting_autofit_desc: "Click to resize all tables in the current file so each column fits its content in one line",
     btn_autofit: "Fit current file",
@@ -193,9 +200,6 @@ const DEFAULT_SETTINGS = {
   tableLayout: "fixed",
   tableWidth: "100%",
 
-  // First column
-  firstColumnWidth: "200",
-
   // Cells
   verticalAlign: "middle",
   lineHeight: "1.3",
@@ -212,6 +216,11 @@ const DEFAULT_SETTINGS = {
   // this.tableWidths (saved alongside settings, see loadSettings)
   widthMode: "adaptive", // adaptive | fixed
   minColWidth: 40,
+
+  // Auto-fit tables progressively as they scroll into view (CM6 only
+  // renders tables near the viewport, so a whole-document fit happens
+  // by scrolling — see setupAutoFitObserver)
+  autoFitOnScroll: true,
 };
 
 // ================================================================
@@ -231,7 +240,6 @@ function generateCSS(settings) {
   // views so theme styles cannot beat a single-class selector (fixed in 1.1.2).
   const thSel = ".markdown-reading-view .markdown-preview-view table thead tr th, .markdown-preview-view.markdown-rendered table thead tr th, .markdown-source-view.mod-cm6 .cm-table-widget table thead tr th, .markdown-preview-view table thead tr th";
   const tdSel = ".markdown-preview-view table td, .markdown-source-view .cm-table-widget table td";
-  const firstColSel = ".markdown-preview-view table th:first-child, .markdown-preview-view table td:first-child, .markdown-source-view .cm-table-widget table th:first-child, .markdown-source-view .cm-table-widget table td:first-child";
   // Column header selector: every first-child cell (th & td) in both views,
   // with HIGH specificity so theme th styles cannot beat it (same rationale
   // as thSel, fixed in 1.1.2).
@@ -253,14 +261,7 @@ function generateCSS(settings) {
   ${cellStyles.join("\n  ")}
 }`);
 
-  // 3. First column width (text wrapping follows Obsidian native behavior)
-  if (settings.firstColumnWidth) {
-    css.push(`${firstColSel} {
-  width: ${settings.firstColumnWidth}px;
-}`);
-  }
-
-  // 4. Header style: bold by default + optional text color, applied to the
+  // 3. Header style: bold by default + optional text color, applied to the
   // first row and/or first column (independent toggles, can be combined).
   // Obsidian themes render thead th bold natively, so when the first row is
   // NOT designated as header we force font-weight: normal to undo it.
@@ -333,6 +334,17 @@ class TableLayoutHelperPlugin extends Plugin {
       });
     });
     this._editorMo.observe(document.body, { childList: true, subtree: true });
+
+    // Per-table watchers that restore widths when Obsidian's built-in
+    // TableEditor rebuilds a widget's colgroup (caret enters the table,
+    // cell edit, add/remove row or column).
+    this._tableWatchers = new Set();
+
+    // Progressive auto-fit: CM6 renders only tables near the viewport,
+    // so a whole-document fit is performed as the user scrolls. Tables
+    // that already have stored widths are restored on attach and skipped
+    // by the observer.
+    this.setupAutoFitObserver();
 
     // Watch data.json for external modifications (e.g. cloud sync from
     // another device). When the file changes on disk but NOT from our
@@ -494,6 +506,14 @@ class TableLayoutHelperPlugin extends Plugin {
       this._editorMo.disconnect();
       this._editorMo = null;
     }
+    if (this._fitIO) {
+      this._fitIO.disconnect();
+      this._fitIO = null;
+    }
+    if (this._tableWatchers) {
+      for (const mo of this._tableWatchers) mo.disconnect();
+      this._tableWatchers.clear();
+    }
     const styleEl = document.getElementById(STYLE_ID);
     if (styleEl) {
       styleEl.remove();
@@ -633,6 +653,29 @@ class TableLayoutHelperPlugin extends Plugin {
     table.dataset.tlhTableId = id;
     this.applyStoredWidths(table, id);
     this.addResizeHandles(table, id);
+    // Keep widths alive when Obsidian rebuilds the widget's colgroup
+    // (caret enters the table, cell edit, add/remove row or column).
+    this.watchTableWidths(table, id);
+    // Progressive whole-document auto-fit: tables that scroll into view
+    // are fitted once. A table that was only manually dragged (record
+    // exists but has no _fit base yet) is still eligible — autoFitTable
+    // fits every column EXCEPT the manual ones. Once fitted, _fit marks
+    // it as done and it is skipped on later scrolls.
+    if (
+      this.settings.autoFitOnScroll &&
+      !this.isTableAlreadyFitted(id) &&
+      table.dataset.tlhAutofit !== "1"
+    ) {
+      this.observeForAutoFit(table);
+    }
+  }
+
+  // A table counts as "already auto-fitted" once its record carries a
+  // _fit natural-width base. A record produced purely by manual drags
+  // has no _fit, so its non-manual columns remain eligible for a fit.
+  isTableAlreadyFitted(id) {
+    const rec = this.tableWidths[id];
+    return !!(rec && Array.isArray(rec._fit) && rec._fit.length > 0);
   }
 
   addResizeHandles(table, id) {
@@ -641,12 +684,16 @@ class TableLayoutHelperPlugin extends Plugin {
     const cells = firstRow.querySelectorAll("th, td");
     const minW = Number(this.settings.minColWidth) || 40;
 
-    for (let i = 0; i < cells.length; i++) {
+    // A handle sits on a column's RIGHT edge and moves the boundary
+    // between that column and its right neighbour. The last column's
+    // outer edge is the table edge, so it gets no handle; single-column
+    // tables get none at all.
+    for (let i = 0; i + 1 < cells.length; i++) {
       const cell = cells[i];
       cell.style.position = "relative";
       const handle = document.createElement("div");
       handle.className = "tlh-col-resizer";
-      handle.addEventListener("mousedown", (e) => {
+      handle.addEventListener("pointerdown", (e) => {
         e.preventDefault();
         e.stopPropagation();
         this.startColDrag(e, table, i, minW, id);
@@ -660,35 +707,261 @@ class TableLayoutHelperPlugin extends Plugin {
     }
   }
 
+  // Read every column's current RENDERED width in pixels. This is ground
+  // truth regardless of whether widths were applied as px or adaptive
+  // percentages, so drag math always starts from what the user sees.
+  // NOTE: read from the first-row CELLS, not from <col> elements — a
+  // <col> has no rendered box of its own and its getBoundingClientRect
+  // is unreliable across Chromium versions.
+  readRenderedColWidths(table) {
+    const firstRow = table.querySelector("tr");
+    const cells = firstRow ? firstRow.querySelectorAll("th, td") : [];
+    const widths = [];
+    for (const cell of Array.from(cells)) {
+      const w = cell.getBoundingClientRect().width;
+      widths.push(w > 0 ? Math.round(w * 100) / 100 : 0);
+    }
+    return widths;
+  }
+
+  // Write one pixel width to EVERY column in the same unit. While the
+  // sum stays equal to the table width under table-layout:fixed, the
+  // browser allocates space exactly as written — which is what makes
+  // dragging 1:1 responsive and prevents any column from ballooning.
+  writeAllColWidthsPx(table, widths) {
+    table.style.tableLayout = "fixed";
+    const cols = table.querySelectorAll("colgroup col");
+    const rows = cols.length ? null : table.querySelectorAll("tr");
+    for (let i = 0; i < widths.length; i++) {
+      const wpx = widths[i] + "px";
+      const col = cols[i];
+      if (col) {
+        col.style.width = wpx;
+        col.style.minWidth = wpx;
+        col.style.maxWidth = wpx;
+      } else if (rows) {
+        for (const row of rows) {
+          const c = row.querySelectorAll("th, td")[i];
+          if (c) {
+            c.style.width = wpx;
+            c.style.minWidth = wpx;
+            c.style.maxWidth = wpx;
+          }
+        }
+      }
+    }
+  }
+
+  // Drag model (same as Excel / Notion / VS Code): moving a boundary
+  // grows one column and shrinks its right neighbour by the SAME delta;
+  // all other columns stay untouched and the total width never changes.
+  // Both columns are clamped to minColWidth, so the dragged column can
+  // never fill the screen. Pointer Events + rAF keep it 1:1 responsive
+  // on mouse, trackpad and touch.
   startColDrag(e, table, colIndex, minW, id) {
     const firstRow = table.querySelector("tr");
-    const cell = firstRow && firstRow.querySelectorAll("th, td")[colIndex];
-    if (!cell) return;
-    const startX = e.clientX;
-    const startW = cell.offsetWidth || 100;
-    document.body.classList.add("tlh-resizing");
+    if (!firstRow) return;
+    const cellCount = firstRow.querySelectorAll("th, td").length;
+    if (cellCount < 2 || colIndex + 1 >= cellCount) return;
+    const partner = colIndex + 1;
 
-    // Live px tooltip that follows the cursor while dragging
+    const startWidths = this.readRenderedColWidths(table);
+    if (startWidths.some((w) => !(w > 0))) return;
+    const startX = e.clientX;
+    const startA = startWidths[colIndex];
+    const startB = startWidths[partner];
+    // Boundary travel limits before one of the two columns hits minW.
+    const maxDx = startB - minW; // drag right: neighbour gives space
+    const minDx = minW - startA; // drag left: dragged column shrinks
+
+    document.body.classList.add("tlh-resizing");
     const tip = document.createElement("div");
     tip.className = "tlh-drag-tip";
     document.body.appendChild(tip);
 
-    const onMove = (ev) => {
-      const w = Math.max(minW, startW + ev.clientX - startX);
-      this.setColWidth(table, colIndex, w);
-      tip.textContent = Math.round(w) + " px";
+    let rafId = 0;
+    let pendingEv = null;
+
+    const paint = (ev) => {
+      let dx = ev.clientX - startX;
+      if (dx > maxDx) dx = maxDx;
+      if (dx < minDx) dx = minDx;
+      const widths = startWidths.slice();
+      widths[colIndex] = startA + dx;
+      widths[partner] = startB - dx;
+      this.writeAllColWidthsPx(table, widths);
+      tip.textContent = Math.round(widths[colIndex]) + " px";
       tip.style.left = ev.clientX + 14 + "px";
       tip.style.top = ev.clientY - 30 + "px";
     };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
+
+    const onMove = (ev) => {
+      pendingEv = ev;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (pendingEv) paint(pendingEv);
+      });
+    };
+    const finish = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingEv) paint(pendingEv); // don't drop the final frame
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", finish);
+      document.removeEventListener("pointercancel", finish);
       document.body.classList.remove("tlh-resizing");
       tip.remove();
-      this.storeTableWidths(table, id);
+      // The handle belongs to colIndex — that is the column the user
+      // deliberately sized; its right neighbour only absorbed the delta.
+      this.storeTableWidths(table, id, [colIndex]);
+      pendingEv = null;
     };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", finish);
+    document.addEventListener("pointercancel", finish);
+  }
+
+  // ================================================================
+  //  colgroup watcher + progressive auto-fit (IntersectionObserver)
+  // ================================================================
+
+  // Observe one table element; when Obsidian's TableEditor rebuilds its
+  // colgroup or wipes a col width, re-apply the stored record. The
+  // watcher disconnects itself when the table leaves the DOM.
+  watchTableWidths(table, id) {
+    if (typeof MutationObserver === "undefined") return;
+    const mo = new MutationObserver(() => {
+      if (!table.isConnected) {
+        mo.disconnect();
+        this._tableWatchers.delete(mo);
+        return;
+      }
+      // Live drag writes widths on purpose; storeTableWidths re-applies
+      // on pointerup — do not fight it mid-gesture.
+      if (document.body.classList.contains("tlh-resizing")) return;
+      if (!this.tableWidths[id]) return;
+      const cols = table.querySelectorAll("colgroup col");
+      const storedIdxs = Object.keys(this.tableWidths[id]).filter(
+        (k) => !k.startsWith("_")
+      );
+      const wiped =
+        storedIdxs.length > 0 &&
+        (cols.length === 0 ||
+          storedIdxs.some((k) => {
+            const col = cols[Number(k)];
+            return !col || !col.style.width;
+          }));
+      if (!wiped) return;
+      // Detach before re-applying so our own writes cannot recurse;
+      // re-attach immediately afterwards.
+      this._tableWatchers.delete(mo);
+      mo.disconnect();
+      this.applyStoredWidths(table, id);
+      this.watchTableWidths(table, id);
+    });
+    mo.observe(table, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style"],
+    });
+    this._tableWatchers.add(mo);
+  }
+
+  // (Re)build the auto-fit IntersectionObserver according to the
+  // current setting. rootMargin pre-fits tables slightly before they
+  // enter the viewport so users rarely see the reflow.
+  setupAutoFitObserver() {
+    if (this._fitIO) {
+      this._fitIO.disconnect();
+      this._fitIO = null;
+    }
+    if (
+      !this.settings.autoFitOnScroll ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      return;
+    }
+    this._fitIO = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const table = entry.target;
+          this._fitIO.unobserve(table);
+          this.scheduleAutoFit(table);
+        }
+      },
+      { root: null, rootMargin: "300px 0px", threshold: 0 }
+    );
+  }
+
+  observeForAutoFit(table) {
+    if (
+      this._fitIO &&
+      table.isConnected &&
+      table.dataset.tlhAutofit !== "1"
+    ) {
+      this._fitIO.observe(table);
+    }
+  }
+
+  // Called when a table approaches/enters the viewport. Wait two frames
+  // for the CM6 widget to finish laying out, then fit once. Tables that
+  // already had a full fit are skipped; manual-only tables are fitted
+  // around their protected columns.
+  scheduleAutoFit(table) {
+    if (table.dataset.tlhAutofit === "1") return;
+    // Skip only tables that already had a full auto-fit (_fit base).
+    // Manual-only records stay eligible so their other columns get
+    // fitted around the protected manual columns.
+    const alreadyFitted = () =>
+      this.isTableAlreadyFitted(table.dataset.tlhTableId);
+    if (alreadyFitted()) return;
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (!table.isConnected || table.dataset.tlhAutofit === "1") return;
+        if (alreadyFitted()) return;
+        const rect = table.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) {
+          // Still folded/hidden — retry on the next intersection.
+          if (this._fitIO) this._fitIO.observe(table);
+          return;
+        }
+        table.dataset.tlhAutofit = "1";
+        const ok = this.autoFitTable(table);
+        if (!ok) {
+          table.dataset.tlhAutofit = "";
+          if (this._fitIO) this._fitIO.observe(table);
+        }
+      })
+    );
+  }
+
+  // Re-scan every rendered table after the auto-fit-on-scroll setting
+  // is switched on. Tables already near the viewport fire immediately
+  // thanks to IntersectionObserver's initial callback.
+  rescanAutoFitTables() {
+    this.setupAutoFitObserver();
+    if (!this._fitIO) return;
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const view = leaf.view;
+      if (!view || !view.contentEl) continue;
+      const tables = view.contentEl.querySelectorAll(
+        "table[data-tlh-table-id]"
+      );
+      for (const table of Array.from(tables)) {
+        const id = table.dataset.tlhTableId;
+        if (
+          !this.isTableAlreadyFitted(id) &&
+          table.dataset.tlhAutofit !== "1"
+        ) {
+          this._fitIO.observe(table);
+        }
+      }
+    }
   }
 
   // Width application prefers colgroup <col> (Obsidian renders one per
@@ -757,7 +1030,13 @@ class TableLayoutHelperPlugin extends Plugin {
     }
   }
 
-  storeTableWidths(table, id) {
+  // manualCols: column indexes the USER just set by hand (drag / exact
+  // width modal). They are persisted in record._manual and win over
+  // every auto-fit forever (until widths are cleared): auto-fit leaves
+  // those columns untouched and distributes space among the rest.
+  // null (the default, used by auto-fit itself) keeps the existing
+  // manual set unchanged.
+  storeTableWidths(table, id, manualCols = null) {
     // Read a column width back from the DOM. In adaptive mode widths are
     // applied as percentages; convert back to pixels against the table's
     // current rendered width so stored values stay in pixel space (the
@@ -799,11 +1078,24 @@ class TableLayoutHelperPlugin extends Plugin {
       // mergeFromDisk): newest _ts wins when two machines hold
       // different values for the same key.
       map._ts = Date.now();
+      const prev = this.tableWidths[id];
       // Keep the auto-fit base recorded by a previous fit — it stays
       // valid across manual drags (content unchanged).
-      const prev = this.tableWidths[id];
       if (prev && Array.isArray(prev._fit)) {
         map._fit = prev._fit;
+      }
+      // Persist the manual-priority column set. A fresh drag adds to
+      // any previously manual columns; auto-fit passes null so the set
+      // simply survives. Indexes whose column no longer exists (table
+      // structure changed) are filtered out and de-duplicated.
+      const prevManual =
+        prev && Array.isArray(prev._manual) ? prev._manual : [];
+      const incoming = Array.isArray(manualCols) ? manualCols : [];
+      const manualSet = new Set(
+        [...prevManual, ...incoming].map(Number).filter((i) => i in map)
+      );
+      if (manualSet.size > 0) {
+        map._manual = Array.from(manualSet).sort((a, b) => a - b);
       }
       this.tableWidths[id] = map;
       // NOTE: do NOT delete same-prefix keys here. A shared prefix
@@ -834,6 +1126,20 @@ class TableLayoutHelperPlugin extends Plugin {
   // switch back to fixed and apply them. This is a manual action
   // (command / settings button), never automatic.
   autoFitTable(table, sourcePath = "") {
+    // Manual-priority columns are decided BEFORE any width is cleared:
+    // their current RENDERED pixel widths are snapshotted so the fit can
+    // restore them verbatim afterwards. (In adaptive mode stored px map
+    // to an older container width — the live rendered width is the
+    // user's actual intent at today's window size.)
+    const fitId =
+      table.dataset.tlhTableId || this.getTableId(table, sourcePath);
+    const prevRec = this.tableWidths[fitId];
+    const manualIdxAll =
+      prevRec && Array.isArray(prevRec._manual)
+        ? prevRec._manual.map(Number)
+        : [];
+    const visualWidths = this.readRenderedColWidths(table);
+
     // 1. Remove any previously applied colgroup widths so auto layout
     //    can compute from content alone.
     const cols = table.querySelectorAll("colgroup col");
@@ -929,8 +1235,6 @@ class TableLayoutHelperPlugin extends Plugin {
     // top of the previously applied widths (growing ~4px per click).
     // Computing from the stored base makes every click produce the
     // exact same result: restore to base, then expand once.
-    const fitId =
-      table.dataset.tlhTableId || this.getTableId(table, sourcePath);
     const fitRec = this.tableWidths[fitId];
     const base =
       fitRec &&
@@ -951,57 +1255,114 @@ class TableLayoutHelperPlugin extends Plugin {
     // 4. Remove the measuring state so normal wrapping returns.
     exitMeasure();
 
-    // 5. Width distribution strategy:
-    //    - If all columns fit within the container (totalNatural <= W):
-    //        distribute extra space proportionally, table fills 100%.
-    //    - If not (content overflows):
-    //        * Column 0 (usually the file-link column) gets priority:
-    //          keep its natural width so wiki links stay on one line,
-    //          capped at FIRST_COL_MAX_RATIO of W (beyond that it wraps).
-    //        * Remaining columns share the leftover space proportionally
-    //          to their natural widths; they are allowed to wrap.
-    //        Total table width is always 100% (no horizontal scrollbar).
+    // 5. Width distribution strategy. Columns are split first:
+    //    MANUAL columns (record._manual — sized by drag or exact-width
+    //    input) keep their snapshotted rendered width VERBATIM; the fit
+    //    may only size the remaining AUTO columns within the space the
+    //    manual columns leave behind. User intent always wins.
+    //    With no manual columns the original whole-table strategy runs
+    //    unchanged (roomy: spread extra space; overflow: column 0 gets
+    //    priority, the rest wrap; total always 100%).
     const minW = Number(this.settings.minColWidth) || 40;
-    const FIRST_COL_MAX_RATIO = 0.6; // first column can take up to 60%
-    const totalNatural = maxWidths.reduce((a, b) => a + b, 0);
     const containerWidth =
       table.parentElement && table.parentElement.clientWidth
         ? table.parentElement.clientWidth
         : 0;
 
-    let finalWidths;
-    if (containerWidth > 0 && totalNatural <= containerWidth) {
-      // Roomy: every column fits on one line; distribute extra space.
-      const extra = containerWidth - totalNatural;
-      finalWidths = maxWidths.map(
-        (w) => w + (w / totalNatural) * extra
-      );
-    } else if (containerWidth > 0) {
-      // Overflow: prioritise column 0, let the rest wrap.
-      const firstNatural = maxWidths[0] || minW;
-      const firstCap = containerWidth * FIRST_COL_MAX_RATIO;
-      const firstWidth = Math.min(firstNatural, firstCap);
-      const remaining = containerWidth - firstWidth;
-
-      const otherNatural = maxWidths.slice(1);
-      const otherSum = otherNatural.reduce((a, b) => a + b, 0) || 1;
-
-      let otherWidths;
-      if (otherSum <= remaining) {
-        // Other columns also fit; give them their natural width plus a
-        // proportional share of whatever is left.
-        const extra = remaining - otherSum;
-        otherWidths = otherNatural.map(
-          (w) => w + (w / otherSum) * extra
-        );
+    const manualIdx = [];
+    const autoIdx = [];
+    for (let i = 0; i < maxWidths.length; i++) {
+      // A _manual index without a usable rendered width (edge case:
+      // measured while hidden) safely falls back to auto for this run.
+      if (manualIdxAll.includes(i) && visualWidths[i] > 0) {
+        manualIdx.push(i);
       } else {
-        // Not enough room: shrink proportionally, allow wrapping.
-        const ratio = remaining / otherSum;
-        otherWidths = otherNatural.map((w) => Math.max(w * ratio, minW));
+        autoIdx.push(i);
       }
-      finalWidths = [firstWidth, ...otherWidths];
+    }
+
+    const finalWidths = new Array(maxWidths.length);
+    let manualUsed = 0;
+    for (const i of manualIdx) {
+      finalWidths[i] = visualWidths[i];
+      manualUsed += visualWidths[i];
+    }
+
+    if (autoIdx.length === 0) {
+      // Every column is user-controlled — auto-fit has nothing to do.
+      // Widths were cleared for measurement, so re-apply the snapshot.
+      table.style.tableLayout = oldLayout || "fixed";
+      this.applyWidthsPx(table, finalWidths);
+      this.storeTableWidths(table, fitId); // keeps _manual intact
+      return { manual: manualIdx.length };
+    }
+
+    if (manualIdx.length === 0) {
+      const FIRST_COL_MAX_RATIO = 0.6; // first column can take up to 60%
+      const totalNatural = maxWidths.reduce((a, b) => a + b, 0);
+      if (containerWidth > 0 && totalNatural <= containerWidth) {
+        // Roomy: every column fits on one line; distribute extra space.
+        const extra = containerWidth - totalNatural;
+        maxWidths.forEach((w, i) => {
+          finalWidths[i] = w + (w / totalNatural) * extra;
+        });
+      } else if (containerWidth > 0) {
+        // Overflow: prioritise column 0, let the rest wrap.
+        const firstNatural = maxWidths[0] || minW;
+        const firstCap = containerWidth * FIRST_COL_MAX_RATIO;
+        finalWidths[0] = Math.min(firstNatural, firstCap);
+        const remaining = containerWidth - finalWidths[0];
+        const otherNatural = maxWidths.slice(1);
+        const otherSum = otherNatural.reduce((a, b) => a + b, 0) || 1;
+        if (otherSum <= remaining) {
+          // Other columns also fit; natural width + share of leftover.
+          const extra = remaining - otherSum;
+          otherNatural.forEach((w, k) => {
+            finalWidths[k + 1] = w + (w / otherSum) * extra;
+          });
+        } else {
+          // Not enough room: shrink proportionally, allow wrapping.
+          const ratio = remaining / otherSum;
+          otherNatural.forEach((w, k) => {
+            finalWidths[k + 1] = Math.max(w * ratio, minW);
+          });
+        }
+      } else {
+        maxWidths.forEach((w, i) => {
+          finalWidths[i] = Math.max(w, minW);
+        });
+      }
     } else {
-      finalWidths = maxWidths.map((w) => Math.max(w, minW));
+      // Mixed table: auto columns share the space LEFT AFTER manual
+      // columns. Roomy leftovers are spread proportionally; short
+      // leftovers shrink the auto columns (they wrap) down to minW.
+      const autoNatural = autoIdx.map((i) => maxWidths[i]);
+      const autoSum = autoNatural.reduce((a, b) => a + b, 0) || 1;
+      if (containerWidth <= 0) {
+        autoIdx.forEach((i, k) => {
+          finalWidths[i] = Math.max(autoNatural[k], minW);
+        });
+      } else {
+        // Guarantee each auto column at least minW even when manual
+        // columns already occupy most of the width; adaptive
+        // normalization afterwards absorbs any slight overflow.
+        const available = Math.max(
+          autoIdx.length * minW,
+          containerWidth - manualUsed
+        );
+        if (autoSum <= available) {
+          const extra = available - autoSum;
+          autoIdx.forEach((i, k) => {
+            finalWidths[i] =
+              autoNatural[k] + (autoNatural[k] / autoSum) * extra;
+          });
+        } else {
+          const ratio = available / autoSum;
+          autoIdx.forEach((i, k) => {
+            finalWidths[i] = Math.max(autoNatural[k] * ratio, minW);
+          });
+        }
+      }
     }
 
     table.style.tableLayout = oldLayout || "fixed";
@@ -1014,7 +1375,7 @@ class TableLayoutHelperPlugin extends Plugin {
       rec._fit = base;
       this.saveMerged();
     }
-    return true;
+    return { manual: manualIdx.length };
   }
 
   // Auto-fit every table in the currently active file.
@@ -1023,6 +1384,7 @@ class TableLayoutHelperPlugin extends Plugin {
     if (!file) return;
     let count = 0;
     let skipped = 0;
+    let manualKept = 0;
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
       if (
@@ -1034,8 +1396,12 @@ class TableLayoutHelperPlugin extends Plugin {
         continue;
       const tables = view.contentEl.querySelectorAll("table");
       for (const table of tables) {
-        if (this.autoFitTable(table, view.file.path)) {
+        // autoFitTable returns { manual: n } on success (truthy), or
+        // false when the table is off-viewport and cannot be measured.
+        const result = this.autoFitTable(table, view.file.path);
+        if (result) {
           count++;
+          manualKept += result.manual || 0;
         } else {
           skipped++;
         }
@@ -1043,7 +1409,15 @@ class TableLayoutHelperPlugin extends Plugin {
     }
     let msg = `XU Table Layout Helper: ${this.t("notice_autofit").replace("{n}", count)}`;
     if (skipped > 0) {
-      msg += `；${this.t("notice_autofit_skipped").replace("{n}", skipped)}`;
+      // With progressive auto-fit on, off-viewport tables are not lost:
+      // simply scrolling to them fits them automatically.
+      const key = this.settings.autoFitOnScroll
+        ? "notice_autofit_skipped"
+        : "notice_autofit_skipped_off";
+      msg += `；${this.t(key).replace("{n}", skipped)}`;
+    }
+    if (manualKept > 0) {
+      msg += `；${this.t("notice_autofit_manual").replace("{n}", manualKept)}`;
     }
     new Notice(msg, 2500);
   }
@@ -1182,6 +1556,11 @@ class TableLayoutHelperPlugin extends Plugin {
           c.style.maxWidth = "";
         }
         table.style.tableLayout = "";
+        // Let progressive auto-fit handle these tables again if enabled.
+        table.dataset.tlhAutofit = "";
+        if (this.settings.autoFitOnScroll) {
+          this.observeForAutoFit(table);
+        }
       }
     }
     new Notice(this.t("notice_widths_cleared"), 2000);
@@ -1226,12 +1605,23 @@ class ColumnWidthModal extends Modal {
 
   submit(value) {
     const px = parseInt(value, 10);
-    if (!Number.isNaN(px) && px > 0) {
-      const min = Number(this.plugin.settings.minColWidth) || 40;
+    if (Number.isNaN(px) || px <= 0) return;
+    const min = Number(this.plugin.settings.minColWidth) || 40;
+    const widths = this.plugin.readRenderedColWidths(this.table);
+    if (widths.length >= 2 && this.colIndex + 1 < widths.length) {
+      // Same balance rule as dragging: the right neighbour absorbs the
+      // delta (down to its minimum); other columns never move.
+      let dx = Math.max(min, px) - widths[this.colIndex];
+      const maxDx = widths[this.colIndex + 1] - min;
+      if (dx > maxDx) dx = maxDx;
+      widths[this.colIndex] += dx;
+      widths[this.colIndex + 1] -= dx;
+      this.plugin.writeAllColWidthsPx(this.table, widths);
+    } else {
       this.plugin.setColWidth(this.table, this.colIndex, Math.max(min, px));
-      this.plugin.storeTableWidths(this.table, this.tableId);
-      this.close();
     }
+    this.plugin.storeTableWidths(this.table, this.tableId, [this.colIndex]);
+    this.close();
   }
 
   onClose() {
@@ -1335,16 +1725,17 @@ class TableLayoutHelperSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(this.t("sec_column_width")).setHeading();
 
     new Setting(containerEl)
-      .setName(this.t("setting_first_col_width"))
-      .setDesc(this.t("setting_first_col_width_desc"))
-      .addText((text) =>
-        text
-          .setPlaceholder("200")
-          .setValue(String(this.plugin.settings.firstColumnWidth))
+      .setName(this.t("setting_auto_fit_on_scroll"))
+      .setDesc(this.t("setting_auto_fit_on_scroll_desc"))
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoFitOnScroll !== false)
           .onChange(async (value) => {
-            this.plugin.settings.firstColumnWidth = value.replace(/[^\d]/g, "");
+            this.plugin.settings.autoFitOnScroll = value;
             await this.plugin.saveSettings();
-            this.plugin.injectStyle();
+            // On: (re)build the observer and scan rendered tables;
+            // off: disconnect so nothing new gets fitted.
+            this.plugin.rescanAutoFitTables();
           })
       );
 

@@ -460,10 +460,20 @@ class TableLayoutHelperPlugin extends Plugin {
     this.addCommand({
       id: "toggle-table-layout",
       name: this.t("cmd_toggle"),
-      callback: () => {
+      callback: async () => {
         this.settings.enabled = !this.settings.enabled;
-        this.saveSettings();
+        await this.saveSettings();
         this.injectStyle();
+        if (this.settings.enabled) {
+          // Re-attach handles/observers to already-rendered tables;
+          // the post-processor only runs for tables rendered afterwards.
+          this.setupAutoFitObserver();
+          this.attachAllRenderedTables();
+        } else {
+          // Fully detach: remove handles, watchers and plugin-applied
+          // inline widths so the table really cannot be dragged.
+          this.detachAllTables();
+        }
         new Notice(
           `XU Table Layout Helper: ${this.settings.enabled ? this.t("notice_enabled") : this.t("notice_disabled")}`,
           2000
@@ -612,14 +622,53 @@ class TableLayoutHelperPlugin extends Plugin {
   //  Column resize (drag header edges / double-click to type width)
   // ================================================================
 
-  // Stable table fingerprint: file path + column count + header text hash
-  // + first data row hash. Row count and source line number are
-  // intentionally EXCLUDED so adding/removing content above the table
-  // does NOT change the ID. (The old Lnn anchor caused width memory to
-  // "disappear" after any edit above the table, producing orphan keys.)
-  // Tables with identical header AND identical first data row share one
-  // width record — acceptable in practice.
+  // Fast, stable string hash (FNV-1a 32-bit, base36). The FULL cell text
+  // is hashed — emoji, punctuation and non-Chinese scripts included — so
+  // tables that differ only by symbols no longer collide (v1.8.0
+  // sanitized them all to "_" and truncated to 30 chars).
+  hashText(str) {
+    let h = 2166136261 >>> 0;
+    const s = String(str || "");
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  // Stable table fingerprint: file path + column count + hash of the
+  // FULL raw header row + hash of the FULL raw first data row. Row count
+  // and source line number are intentionally EXCLUDED so adding/removing
+  // content above the table does NOT change the ID. Tables with identical
+  // header AND identical first data row share one width record.
   getTableId(table, sourcePath) {
+    const rows = table.querySelectorAll("tr");
+    const headerRow = rows[0];
+    const dataRow = rows[1];
+    const headerCells = headerRow
+      ? headerRow.querySelectorAll("th, td")
+      : [];
+    const headerTexts = [];
+    for (const cell of headerCells) {
+      headerTexts.push((cell.textContent || "").trim());
+    }
+    const headerHash = this.hashText(headerTexts.join("\u0001"));
+    let dataHash = "";
+    if (dataRow) {
+      const dataCells = dataRow.querySelectorAll("th, td");
+      const dataTexts = [];
+      for (const cell of dataCells) {
+        dataTexts.push((cell.textContent || "").trim());
+      }
+      dataHash = this.hashText(dataTexts.join("\u0001"));
+    }
+    return `w:${sourcePath}:${headerCells.length}:${headerHash}:${dataHash}`;
+  }
+
+  // v1.8.0 fingerprint, kept verbatim so existing records can be found
+  // and migrated lazily: text truncated to 30 chars and every character
+  // outside [a-zA-Z0-9一-龥|] replaced by "_".
+  getLegacyTableId(table, sourcePath) {
     const rows = table.querySelectorAll("tr");
     const headerRow = rows[0];
     const dataRow = rows[1];
@@ -645,11 +694,83 @@ class TableLayoutHelperPlugin extends Plugin {
     return `w:${sourcePath}:${headerCells.length}:${headerHash}:${dataHash}`;
   }
 
+  // Resolve a table's current-format ID, lazily migrating a v1.8.0
+  // record when the new ID has no record yet. The old record is COPIED
+  // to the new key (keeping _ts/_fit/_manual and every column) and then
+  // removed from memory; the batched force-save persists it. No width
+  // data is lost, and unmigrated records stay on disk untouched.
+  resolveTableId(table, sourcePath) {
+    const id = this.getTableId(table, sourcePath);
+    if (!this.tableWidths[id]) {
+      const legacyId = this.getLegacyTableId(table, sourcePath);
+      const legacyRec = legacyId !== id && this.tableWidths[legacyId];
+      if (legacyRec) {
+        const rec = Object.assign({}, legacyRec);
+        rec._ts = Date.now();
+        this.tableWidths[id] = rec;
+        delete this.tableWidths[legacyId];
+        this.scheduleWidthSave();
+      }
+    }
+    return id;
+  }
+
+  // Batch migration writes: rendering many tables saves only once.
+  scheduleWidthSave() {
+    if (this._widthSaveTimer) return;
+    this._widthSaveTimer = setTimeout(() => {
+      this._widthSaveTimer = null;
+      // force=true: the removed legacy keys must not be merged back.
+      this.saveMerged(true);
+    }, 1000);
+  }
+
+  // Non-meta column widths of a record, as sorted [index, px] pairs.
+  recordColWidths(stored) {
+    const entries = [];
+    if (!stored) return entries;
+    for (const key of Object.keys(stored)) {
+      if (key.startsWith("_")) continue;
+      const idx = Number(key);
+      const w = Number(stored[key]);
+      if (!Number.isInteger(idx) || idx < 0) continue;
+      if (!Number.isFinite(w) || w <= 0) continue;
+      entries.push([idx, w]);
+    }
+    entries.sort((a, b) => a[0] - b[0]);
+    return entries;
+  }
+
+  tableColCount(table) {
+    const cols = table.querySelectorAll("colgroup col");
+    if (cols.length > 0) return cols.length;
+    const firstRow = table.querySelector("tr");
+    return firstRow ? firstRow.querySelectorAll("th, td").length : 0;
+  }
+
+  // Keep the table box (layout mode + width) in sync with the settings.
+  // Inline styles beat the injected stylesheet, so every code path that
+  // writes column widths must also write these two properties from the
+  // user's settings instead of hard-coding fixed / 100%.
+  // Obsidian 1.15 ships a core rule
+  //   body:not(.table-width-obsidian-default) :is(...) table { width:100% !important }
+  // so a normal inline width is silently overridden. Writing the
+  // configured width with priority makes the setting actually take
+  // effect (100%/auto/px alike); clear paths remove the property again.
+  applyTableBox(table) {
+    table.style.tableLayout = this.settings.tableLayout || "fixed";
+    table.style.setProperty(
+      "width",
+      this.settings.tableWidth || "100%",
+      "important"
+    );
+  }
+
   attachResizeHandles(table, sourcePath) {
     if (table.dataset.tlhResized === "1") return;
     table.dataset.tlhResized = "1";
 
-    const id = this.getTableId(table, sourcePath);
+    const id = this.resolveTableId(table, sourcePath);
     table.dataset.tlhTableId = id;
     this.applyStoredWidths(table, id);
     this.addResizeHandles(table, id);
@@ -816,7 +937,8 @@ class TableLayoutHelperPlugin extends Plugin {
       tip.remove();
       // The handle belongs to colIndex — that is the column the user
       // deliberately sized; its right neighbour only absorbed the delta.
-      this.storeTableWidths(table, id, [colIndex]);
+      // Read the id from the DOM in case an editor rebuild refreshed it.
+      this.storeTableWidths(table, table.dataset.tlhTableId || id, [colIndex]);
       pendingEv = null;
     };
     document.addEventListener("pointermove", onMove);
@@ -898,14 +1020,22 @@ class TableLayoutHelperPlugin extends Plugin {
     );
   }
 
-  observeForAutoFit(table) {
-    if (
-      this._fitIO &&
-      table.isConnected &&
-      table.dataset.tlhAutofit !== "1"
-    ) {
-      this._fitIO.observe(table);
+  observeForAutoFit(table, attempt = 0) {
+    if (!this._fitIO || !this.settings.autoFitOnScroll) return;
+    if (table.dataset.tlhAutofit === "1") return;
+    if (!table.isConnected) {
+      // Reading-view post-processor tables are attached BEFORE they are
+      // inserted into the document, so the old isConnected gate silently
+      // dropped the observation and reading-view auto-fit never ran.
+      // Wait (max ~1s) for insertion instead of giving up.
+      if (attempt < 60) {
+        requestAnimationFrame(() =>
+          this.observeForAutoFit(table, attempt + 1)
+        );
+      }
+      return;
     }
+    this._fitIO.observe(table);
   }
 
   // Called when a table approaches/enters the viewport. Wait two frames
@@ -987,16 +1117,22 @@ class TableLayoutHelperPlugin extends Plugin {
   }
 
   // Apply pixel widths as normalized percentages (adaptive fill). The
-  // table takes 100% of its container; each column gets its share of the
-  // total. The browser re-flows automatically on window resize — no
-  // resize listeners needed.
+  // table takes the configured width; each column gets its share of the
+  // total. Missing entries (sparse legacy records, columns added after
+  // the record was saved) are filled with the mean of the known widths —
+  // never 0 — so no column collapses. Indexes are PRESERVED: widths[i]
+  // belongs to column i, it is never compacted.
   applyWidthsAdaptive(table, widths) {
-    const list = widths.filter((w) => Number.isFinite(w) && w > 0);
-    if (list.length === 0) return;
+    const list = (widths || []).map((w) => Number(w));
+    const present = list.filter((w) => Number.isFinite(w) && w > 0);
+    if (present.length === 0) return;
+    const mean = present.reduce((a, b) => a + b, 0) / present.length;
+    for (let i = 0; i < list.length; i++) {
+      if (!(Number.isFinite(list[i]) && list[i] > 0)) list[i] = mean;
+    }
     const total = list.reduce((a, b) => a + b, 0);
-    if (total <= 0) return;
-    table.style.tableLayout = "fixed";
-    table.style.width = "100%";
+    if (!(total > 0)) return;
+    this.applyTableBox(table);
     const cols = table.querySelectorAll("colgroup col");
     for (let i = 0; i < list.length; i++) {
       const pct = ((list[i] / total) * 100).toFixed(3) + "%";
@@ -1021,6 +1157,7 @@ class TableLayoutHelperPlugin extends Plugin {
 
   // Mode-aware batch application for computed pixel arrays (auto-fit).
   applyWidthsPx(table, widths) {
+    this.applyTableBox(table);
     if (this.settings.widthMode === "fixed") {
       for (let i = 0; i < widths.length; i++) {
         this.setColWidth(table, i, widths[i]);
@@ -1396,6 +1533,9 @@ class TableLayoutHelperPlugin extends Plugin {
         continue;
       const tables = view.contentEl.querySelectorAll("table");
       for (const table of tables) {
+        // Folded/hidden CM6 widgets are not rendered slots — skip them
+        // silently instead of counting them as "outside the viewport".
+        if (table.offsetParent === null) continue;
         // autoFitTable returns { manual: n } on success (truthy), or
         // false when the table is off-viewport and cannot be measured.
         const result = this.autoFitTable(table, view.file.path);
@@ -1443,24 +1583,31 @@ class TableLayoutHelperPlugin extends Plugin {
       }
     }
     if (!stored) return;
-    table.style.tableLayout = "fixed";
+    // Map widths by their ORIGINAL column index. Legacy records may only
+    // contain one or two columns; compacting them with filter().map()
+    // used to shift the widths onto the wrong columns (and produce
+    // 0px/100% collapses). Missing columns are filled downstream.
+    const entries = this.recordColWidths(stored);
+    if (entries.length === 0) return;
+    const colCount = this.tableColCount(table);
+    const maxIdx = entries[entries.length - 1][0];
+    const widthLen = colCount > 0 ? colCount : maxIdx + 1;
+    this.applyTableBox(table);
     if (this.settings.widthMode === "fixed") {
-      for (const idx of Object.keys(stored)) {
-        if (idx.startsWith("_")) continue; // meta keys (_ts, _fit), not column indexes
-        this.setColWidth(table, Number(idx), stored[idx]);
+      // Fixed pixels: write only the columns the record actually has.
+      for (const [idx, w] of entries) {
+        if (idx >= widthLen) continue;
+        this.setColWidth(table, idx, w);
       }
       return;
     }
-    // Adaptive fill: normalize the stored pixel widths into percentages
-    // (ratios preserved) so the table always fills its container and
-    // follows window resizes; no min/max caps — they would re-introduce
-    // horizontal overflow on narrow pages.
-    this.applyWidthsAdaptive(
-      table,
-      Object.keys(stored)
-        .filter((idx) => !idx.startsWith("_"))
-        .map((idx) => stored[idx])
-    );
+    // Adaptive fill: build an index-aligned array (0 = missing) and let
+    // applyWidthsAdaptive fill gaps with the mean, preserving ratios.
+    const widths = new Array(widthLen).fill(0);
+    for (const [idx, w] of entries) {
+      if (idx < widthLen) widths[idx] = w;
+    }
+    this.applyWidthsAdaptive(table, widths);
   }
 
   // Re-apply stored widths to every rendered table (reading view and
@@ -1473,7 +1620,7 @@ class TableLayoutHelperPlugin extends Plugin {
       const tables = view.contentEl.querySelectorAll("table");
       for (const table of Array.from(tables)) {
         const path = view.file ? view.file.path : "";
-        const id = table.dataset.tlhTableId || this.getTableId(table, path);
+        const id = table.dataset.tlhTableId || this.resolveTableId(table, path);
         if (this.tableWidths[id]) {
           this.applyStoredWidths(table, id);
         } else if (this.settings.widthMode === "fixed") {
@@ -1482,7 +1629,7 @@ class TableLayoutHelperPlugin extends Plugin {
           const cols = table.querySelectorAll("colgroup col");
           for (const col of cols) {
             if (col.style.width.endsWith("%")) {
-              table.style.width = "";
+              table.style.removeProperty("width");
               for (const c of table.querySelectorAll("colgroup col")) {
                 c.style.width = "";
                 c.style.minWidth = "";
@@ -1501,6 +1648,9 @@ class TableLayoutHelperPlugin extends Plugin {
   // whose colgroup was rebuilt by the TableEditor (add/remove row or
   // column) — the latter only needs widths re-applied.
   attachEditorTableWidgets() {
+    // The body MutationObserver keeps running while the plugin is
+    // disabled (it is only disconnected on unload), so guard here too.
+    if (!this.settings.enabled) return;
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
       if (!view || !view.contentEl || !view.file) continue;
@@ -1512,12 +1662,71 @@ class TableLayoutHelperPlugin extends Plugin {
         if (table.dataset.tlhResized !== "1") {
           this.attachResizeHandles(table, path);
         } else {
-          const id = this.getTableId(table, path);
+          const id = this.resolveTableId(table, path);
           table.dataset.tlhTableId = id;
           if (this.tableWidths[id]) {
             this.applyStoredWidths(table, id);
           }
         }
+      }
+    }
+  }
+
+  // Re-attach handles/observers to every currently rendered table. Used
+  // when the plugin is re-enabled: the post-processor only covers tables
+  // rendered after that moment, and editor widgets only re-attach on the
+  // next widget rebuild.
+  attachAllRenderedTables() {
+    if (!this.settings.enabled) return;
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const view = leaf.view;
+      if (!view || !view.contentEl || !view.file) continue;
+      const tables = view.contentEl.querySelectorAll("table");
+      for (const table of Array.from(tables)) {
+        this.attachResizeHandles(table, view.file.path);
+      }
+    }
+  }
+
+  // Fully disable the drag UI: remove handles, stop watchers/auto-fit,
+  // and strip the inline widths/layout this plugin applied. Width records
+  // are kept on disk, so re-enabling restores them.
+  detachAllTables() {
+    if (this._fitIO) {
+      this._fitIO.disconnect();
+      this._fitIO = null;
+    }
+    if (this._tableWatchers) {
+      for (const mo of this._tableWatchers) mo.disconnect();
+      this._tableWatchers.clear();
+    }
+    const tip = document.querySelector(".tlh-drag-tip");
+    if (tip) tip.remove();
+    document.body.classList.remove("tlh-resizing");
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const view = leaf.view;
+      if (!view || !view.contentEl) continue;
+      for (const table of Array.from(view.contentEl.querySelectorAll("table"))) {
+        for (const handle of Array.from(
+          table.querySelectorAll(".tlh-col-resizer")
+        )) {
+          handle.remove();
+        }
+        for (const col of table.querySelectorAll("colgroup col")) {
+          col.style.width = "";
+          col.style.minWidth = "";
+          col.style.maxWidth = "";
+        }
+        for (const cell of table.querySelectorAll("th, td")) {
+          cell.style.width = "";
+          cell.style.minWidth = "";
+          cell.style.maxWidth = "";
+        }
+        table.style.tableLayout = "";
+        table.style.removeProperty("width");
+        delete table.dataset.tlhResized;
+        delete table.dataset.tlhTableId;
+        delete table.dataset.tlhAutofit;
       }
     }
   }
@@ -1556,6 +1765,7 @@ class TableLayoutHelperPlugin extends Plugin {
           c.style.maxWidth = "";
         }
         table.style.tableLayout = "";
+        table.style.removeProperty("width");
         // Let progressive auto-fit handle these tables again if enabled.
         table.dataset.tlhAutofit = "";
         if (this.settings.autoFitOnScroll) {
@@ -1620,7 +1830,11 @@ class ColumnWidthModal extends Modal {
     } else {
       this.plugin.setColWidth(this.table, this.colIndex, Math.max(min, px));
     }
-    this.plugin.storeTableWidths(this.table, this.tableId, [this.colIndex]);
+    this.plugin.storeTableWidths(
+      this.table,
+      this.table.dataset.tlhTableId || this.tableId,
+      [this.colIndex]
+    );
     this.close();
   }
 
@@ -1764,6 +1978,9 @@ class TableLayoutHelperSettingTab extends PluginSettingTab {
             this.plugin.settings.tableLayout = value;
             await this.plugin.saveSettings();
             this.plugin.injectStyle();
+            // Inline layout set by width application beats the stylesheet,
+            // so re-apply the stored widths with the new layout mode.
+            this.plugin.reapplyAllWidths();
           })
       );
 
@@ -1778,6 +1995,9 @@ class TableLayoutHelperSettingTab extends PluginSettingTab {
             this.plugin.settings.tableWidth = value || "100%";
             await this.plugin.saveSettings();
             this.plugin.injectStyle();
+            // Inline width beats the stylesheet — rewrite it on every
+            // rendered table that carries a width record.
+            this.plugin.reapplyAllWidths();
           })
       );
 
@@ -1870,6 +2090,7 @@ class TableLayoutHelperSettingTab extends PluginSettingTab {
             this.plugin.settings.language = savedLang;
             await this.plugin.saveSettings();
             this.plugin.injectStyle();
+            this.plugin.reapplyAllWidths();
             this.plugin.registerCommands();
             this.display();
             new Notice(this.t("notice_reset"), 2000);
